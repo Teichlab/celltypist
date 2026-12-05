@@ -227,7 +227,9 @@ def train(X = None,
         Also accepts any list-like objects already loaded in memory (such as an array).
         This names matrix columns; it does not select features. For AnnData and data frames,
         gene names come from the object. To train on selected genes, subset the input columns
-        first (for AnnData, subset a copy containing the normalized expression in `.X`).
+        first. For AnnData, subset a copy containing the normalized expression in `.X`.
+        Use `check_expression = False` for a preselected gene panel, because its normalized
+        values sum to less than the original count total per cell.
     transpose_input
         Whether to transpose the input matrix. Set to `True` if `X` is provided in a gene-by-cell format.
         (Default: `False`)
