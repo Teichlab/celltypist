@@ -16,6 +16,7 @@ training using the column that contains the training labels:
    )
 
 Each observed type keeps at most 2,000 cells. Types with fewer cells keep all of
-their cells. Downsampling reduces the number of training cells. Selecting
-highly variable genes reduces the number of features. Assess either choice on
-held-out data if your reference has heterogeneous cell types.
+their cells. Downsampling reduces the number of training cells and can discard cell states within a type. Selecting highly
+variable genes keeps fewer features and can remove useful lower-variance
+markers. Assess either choice on held-out data. If the feature panel is already
+fixed, leave ``feature_selection=False`` when training.
