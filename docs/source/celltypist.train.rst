@@ -22,5 +22,7 @@ log1p-normalized expression at 10,000 counts per cell in ``adata.X``:
 
 This is an example of the feature-selection approach used for many built-in
 models. The training data and exact settings vary by model. If you already
-selected a feature panel, pass that subset as the input and leave
-``feature_selection=False``.
+selected a feature panel, pass that subset as the input and set
+``feature_selection=False``. If you selected genes after normalizing the
+full expression matrix, also set ``check_expression=False`` because the
+subset no longer contains the original total expression per cell.
