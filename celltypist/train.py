@@ -225,7 +225,11 @@ def train(X = None,
     genes
         Path to the file containing one gene per line corresponding to the genes in `X`.
         Also accepts any list-like objects already loaded in memory (such as an array).
-        Note `genes` will be extracted from `X` where possible (e.g., `X` is an AnnData or data frame).
+        This names matrix columns; it does not select features. For AnnData and data frames,
+        gene names come from the object. To train on selected genes, subset the input columns
+        first. For AnnData, subset a copy containing the normalized expression in `.X`.
+        Use `check_expression = False` for a preselected gene panel, because its normalized
+        values sum to less than the original count total per cell.
     transpose_input
         Whether to transpose the input matrix. Set to `True` if `X` is provided in a gene-by-cell format.
         (Default: `False`)
