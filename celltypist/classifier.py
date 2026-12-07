@@ -5,6 +5,7 @@ import scanpy as sc
 from anndata import AnnData
 import numpy as np
 import pandas as pd
+from scipy.sparse import issparse
 from matplotlib import pyplot as plt
 from .models import Model
 from . import logger
@@ -371,7 +372,11 @@ class Classifier():
         means_ = self.model.scaler.mean_[lr_idx] if self.model.scaler.with_mean else 0
         sds_ = self.model.scaler.scale_[lr_idx]
         self.indata = (self.indata[:, k_x_idx] - means_) / sds_
-        self.indata[self.indata > 10] = 10
+        if issparse(self.indata):
+            self.indata = self.indata.tocsr()
+            np.minimum(self.indata.data, 10, out=self.indata.data)
+        else:
+            self.indata[self.indata > 10] = 10
 
         ni, fs, cf = self.model.classifier.n_features_in_, self.model.classifier.features, self.model.classifier.coef_
         self.model.classifier.n_features_in_ = lr_idx.size
