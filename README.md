@@ -730,6 +730,11 @@ Currently, there is no plan for R compatibility. Try to convert R objects into A
   hier_predictions.to_table(folder = '/path/to/a/folder', prefix = '', xlsx = True)
   ```
   There are also additional attributes stored in `hier_predictions`, including `.decision_matrix` (dictionary of decision matrices at each level), `.probability_matrix` (dictionary of probability matrices at each level), and `.tree` (the input cell type hierarchy within the model used). You can, for example, use `celltypist.treeviz(hier_predictions.tree, show_node_label = True)` to inspect the cell types contained at each hierarchical level.
+
+  For LCPN models, set `predict_along_path = True` to evaluate every child branch for every query cell and populate `.decision_matrix` and `.probability_matrix` for all valid cell types. With the default `False`, each node selects its highest-probability child and prediction continues only along that branch; the other branches are skipped, which saves computation time and leaves their matrix entries as NaN.
+  ```python
+  hier_predictions = celltypist.hier_annotate(input_file, model = 'Human_Tissue_Immune_LCPN.pkl', predict_along_path = True)
+  ```
   </details>
 
 + <details>

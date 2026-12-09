@@ -396,18 +396,24 @@ class HierAnnotationResult():
         A :class:`~pandas.DataFrame` object of majority-voted prediction results at each level. Only present when majority voting is performed.
     decision_matrix
         A dictionary of decision matrices representing the decision score of each cell belonging to a given cell type at each level.
-        In LCPN results, a cell's unconsidered branches (i.e., cell types outside its traversed branch) are represented as NaN.
+        In LCPN results, untraversed branches are represented as NaN unless ``predict_along_path=True``.
     probability_matrix
         A dictionary of probability matrices representing the probability each cell belongs to a given cell type at each level.
-        In LCPN results, a cell's unconsidered branches (i.e., cell types outside its traversed branch) are represented as NaN.
-    full_prob_matrix
-        Optional dictionary of per-level probability matrices. Present for LCPN results when ``all_probs=True``. Contains probabilities for all valid labels across all query cells.
+        In LCPN results, untraversed branches are represented as NaN unless ``predict_along_path=True``.
     conf_score
         A :class:`~pandas.DataFrame` object of confidence scores at each level. Only present when confidence scores are calculated.
         In LCPN results, cells may have NaN confidence scores when their majority-voted cell type labels lie outside their traversed branches.
     truncated_labels
         A :class:`~pandas.DataFrame` object of truncated labels and their confidence scores. Only present if label truncation is performed for an LCPN result.
         A `majority_voting` column will also exist if over-clustering information is available in the LCPN result and thus majority voting is performed.
+    refined_probability_matrix
+        A dictionary of cumulative path probability matrices at each level. Only present after ``refine_lcl_predictions`` is called on an LCL result.
+    refined_predicted_labels
+        A :class:`~pandas.DataFrame` object of refined labels at each level. Only present after ``refine_lcl_predictions`` is called on an LCL result.
+    refined_conf_score
+        A :class:`~pandas.DataFrame` object of refined confidence scores at each level. Only present after ``refine_lcl_predictions`` is called on an LCL result.
+    refined_majority_voting
+        A :class:`~pandas.DataFrame` object of majority-voted refined labels at each level. Only present when majority voting is performed during ``refine_lcl_predictions``.
     cell_count
         Number of input cells which have undergone the prediction process.
     adata
@@ -713,9 +719,10 @@ class HierAnnotationResult():
         Returns
         ----------
         None
-            Adds ``refined_probability_matrix``, ``refined_labels`` and
+            Adds ``refined_probability_matrix``, ``refined_predicted_labels`` and
             ``refined_conf_score`` to this result. If clustering information is
-            available, also adds ``refined_majority_voting``.
+            available, also adds ``refined_majority_voting`` and updates
+            ``self.over_clustering`` with the clustering vector used for voting.
         """
         if self.mode != 'LCL':
             raise ValueError('🛑 This method is only applicable to LCL predictions')
@@ -729,72 +736,37 @@ class HierAnnotationResult():
         cells = self.predicted_labels.index
         max_depth = tree.depth
         root_name = tree.root.original_name
-        leaves = [
-            node.original_name
-            for node in tree.iter_nodes(leaf_only=True)
-            if node.size > 0
-        ]
+        paths = [[node.original_name for node in tree.extract_path(leaf.original_name, print_path = False)]
+                 for leaf in tree.iter_nodes(leaf_only = True) if leaf.size > 0]
+        paths = [path + [path[-1]] * (max_depth - len(path)) for path in paths]
 
-        paths = [
-            [node.original_name for node in tree.extract_path(leaf, print_path=False)]
-            for leaf in leaves
-        ]
-        paths = [
-            path + [leaf] * (max_depth - len(path))
-            for leaf, path in zip(leaves, paths)
-        ]
-        level_labels = {
-            depth: list(dict.fromkeys(path[depth - 1] for path in paths))
-            for depth in range(1, max_depth + 1)
-        }
-        level_paths = {
-            depth: {
-                path[depth - 1]: tuple(path[:depth])
-                for path in paths
-            }
-            for depth in range(1, max_depth + 1)
-        }
+        level_labels = {depth: list(dict.fromkeys(path[depth - 1] for path in paths))
+                        for depth in range(1, max_depth + 1)}
+        level_paths = {depth: {path[depth - 1]: tuple(path[:depth]) for path in paths}
+                       for depth in range(1, max_depth + 1)}
 
         level_probs = {1: {root_name: np.ones(len(cells), dtype=float)}}
         for depth in range(2, max_depth + 1):
             labels = level_labels[depth]
-            matrix = self.probability_matrix.get(f'level{depth}')
-
-            if matrix is None:
-                if len(labels) != 1:
-                    raise ValueError(f"🛑 Missing probability matrix 'level{depth}'")
+            if len(labels) == 1 and f'level{depth}' not in self.probability_matrix:
                 level_probs[depth] = {labels[0]: np.ones(len(cells), dtype=float)}
-            else:
-                values = matrix.loc[cells, labels].to_numpy(dtype=float)
-                level_probs[depth] = dict(zip(labels, values.T))
+                continue
+            matrix = self.probability_matrix[f'level{depth}']
+            values = matrix.loc[cells, labels].to_numpy(dtype=float)
+            level_probs[depth] = dict(zip(labels, values.T))
 
         log_scores = {1: {root_name: np.zeros(len(cells), dtype=float)}}
         with np.errstate(divide='ignore'):
             for depth in range(2, max_depth + 1):
-                log_scores[depth] = {
-                    label: log_scores[depth - 1][level_paths[depth][label][-2]]
-                    + np.log(level_probs[depth][label])
-                    for label in level_labels[depth]
-                }
+                log_scores[depth] = {label: log_scores[depth - 1][level_paths[depth][label][-2]]
+                                     + np.log(level_probs[depth][label])
+                                     for label in level_labels[depth]}
 
-        level_scores = {
-            depth: np.column_stack([
-                log_scores[depth][label] for label in level_labels[depth]
-            ])
-            for depth in range(1, max_depth + 1)
-        }
-        score_arrays = {
-            depth: np.exp(scores)
-            for depth, scores in level_scores.items()
-        }
-        refined_probability_matrix = {
-            f'level{depth}': pd.DataFrame(
-                score_arrays[depth],
-                index=cells,
-                columns=level_labels[depth]
-            )
-            for depth in range(1, max_depth + 1)
-        }
+        level_scores = {depth: np.column_stack([log_scores[depth][label] for label in level_labels[depth]])
+                        for depth in range(1, max_depth + 1)}
+        score_arrays = {depth: np.exp(scores) for depth, scores in level_scores.items()}
+        refined_probability_matrix = {f'level{depth}': pd.DataFrame(score_arrays[depth], index = cells, columns = level_labels[depth])
+                                       for depth in range(1, max_depth + 1)}
 
         labels_by_level = {}
         conf_by_level = {}
@@ -804,24 +776,16 @@ class HierAnnotationResult():
             final_scores = level_scores[max_depth]
             valid = np.isfinite(final_scores).any(axis=1)
             best_idx = final_scores.argmax(axis=1)
-            path_matrix = np.asarray(
-                [level_paths[max_depth][label] for label in final_labels],
-                dtype=object
-            )
+            path_matrix = np.asarray([level_paths[max_depth][label] for label in final_labels], dtype=object)
             selected_paths = path_matrix[best_idx].copy()
             selected_paths[~valid] = None
+            rows = np.flatnonzero(valid)
 
             for depth in range(1, max_depth + 1):
-                labels_by_level[f'level{depth}_refined_labels'] = selected_paths[:, depth - 1]
-                label_indices = {
-                    label: idx for idx, label in enumerate(level_labels[depth])
-                }
-                selected_indices = np.array([
-                    label_indices[label]
-                    for label in path_matrix[best_idx[valid], depth - 1]
-                ], dtype=int)
+                labels_by_level[f'level{depth}_refined_predicted_labels'] = selected_paths[:, depth - 1]
+                label_indices = {label: idx for idx, label in enumerate(level_labels[depth])}
+                selected_indices = np.array([label_indices[label] for label in path_matrix[best_idx[valid], depth - 1]], dtype=int)
                 confidence = np.zeros(len(cells), dtype=float)
-                rows = np.flatnonzero(valid)
                 confidence[valid] = score_arrays[depth][rows, selected_indices]
                 conf_by_level[f'level{depth}_conf_score'] = confidence
         else:
@@ -834,20 +798,18 @@ class HierAnnotationResult():
 
                 confidence = score_arrays[depth][np.arange(len(cells)), best_idx]
                 confidence[~valid] = 0.0
-                labels_by_level[f'level{depth}_refined_labels'] = labels
+                labels_by_level[f'level{depth}_refined_predicted_labels'] = labels
                 conf_by_level[f'level{depth}_conf_score'] = confidence
 
-        refined_labels = pd.DataFrame(labels_by_level, index=cells)
-        refined_conf = pd.DataFrame(conf_by_level, index=cells)
+        refined_predicted_labels = pd.DataFrame(labels_by_level, index = cells)
+        refined_conf = pd.DataFrame(conf_by_level, index = cells)
 
         if over_clustering is not None:
             logger.info('🗳️ Majority voting the refined predictions')
-            majority_voting = pd.DataFrame(index=cells)
-            for col in refined_labels.columns:
-                mv = _majority_vote(refined_labels[col], over_clustering, min_prop)
-                majority_voting[
-                    col.replace('refined_labels', 'majority_voting')
-                ] = mv.majority_voting
+            majority_voting = pd.DataFrame(index = cells)
+            for col in refined_predicted_labels.columns:
+                mv = _majority_vote(refined_predicted_labels[col], over_clustering, min_prop)
+                majority_voting[col.replace('refined_predicted_labels', 'majority_voting')] = mv.majority_voting
             self.refined_majority_voting = majority_voting
             self.over_clustering = mv.over_clustering
 
@@ -857,15 +819,10 @@ class HierAnnotationResult():
                 values = score_arrays[depth]
                 if values.size and values.max() > values.min():
                     key = f'level{depth}_conf_score'
-                    refined_conf[key] = np.clip(
-                        (refined_conf[key] - values.min())
-                        / (values.max() - values.min()),
-                        0.0,
-                        1.0
-                    )
+                    refined_conf[key] = np.clip((refined_conf[key] - values.min()) / (values.max() - values.min()), 0.0, 1.0)
 
         self.refined_probability_matrix = refined_probability_matrix
-        self.refined_labels = refined_labels
+        self.refined_predicted_labels = refined_predicted_labels
         self.refined_conf_score = refined_conf
 
         logger.info('✅ Refining LCL predictions done!')
@@ -1080,7 +1037,7 @@ class HierClassifier():
             if hasattr(_bridge, attr):
                 setattr(self, attr, getattr(_bridge, attr))
 
-    def celltype(self, reshape_lcpn: bool = True, all_probs: bool = False) -> HierAnnotationResult:
+    def celltype(self, reshape_lcpn: bool = True, predict_along_path: bool = False) -> HierAnnotationResult:
         """
         Run hierarchical celltyping jobs to predict cell types of input data.
 
@@ -1089,8 +1046,8 @@ class HierClassifier():
         reshape_lcpn
             Whether to reshape a node-based LCPN result into a level-based LCL-like result. Only for developer use.
             (Default: `True`)
-        all_probs
-            Whether to predict probabilities for all LCPN nodes on all query cells.
+        predict_along_path
+            Whether to predict along all branches of the LCPN tree. If ``True``, every child branch is evaluated for every query cell, and the decision and probability matrices are populated for all valid cell types. If ``False``, each node selects its highest-probability child and prediction continues only along that branch, skipping the other branches and saving computation time. This argument has no effect for LCL models.
             (Default: ``False``)
 
         Returns
@@ -1202,7 +1159,8 @@ class HierClassifier():
                     prob_mats[node.original_name] = pd.DataFrame(1, index = cell_index, columns = [valid_child.original_name])
                     _predict_node(valid_child, cell_index)
             _predict_node(self.model.tree.root, self.indata_names)
-            if all_probs:
+            if predict_along_path:
+                full_node_decisions = {}
                 full_node_probs = {}
 
                 def _predict_full_nodes(node):
@@ -1214,91 +1172,66 @@ class HierClassifier():
                         model = self.model.model_mapping[node.model]
                         overlap_idx = np.where(np.isin(self.indata_genes, model.classifier.features))[0]
                         level_idx = pd.Index(model.classifier.features).get_indexer(self.indata_genes[overlap_idx])
-                        X = _memory_scale(
-                            self.indata[:, overlap_idx],
-                            model.scaler.mean_[level_idx] if model.scaler.with_mean else None,
-                            model.scaler.scale_[level_idx],
-                        )
+                        X = _memory_scale(self.indata[:, overlap_idx],
+                                          model.scaler.mean_[level_idx] if model.scaler.with_mean else None,
+                                          model.scaler.scale_[level_idx])
 
                         ni, fs, cf = model.classifier.n_features_in_, model.classifier.features, model.classifier.coef_
                         try:
                             model.classifier.n_features_in_ = len(level_idx)
                             model.classifier.features = model.classifier.features[level_idx]
                             model.classifier.coef_ = model.classifier.coef_[:, level_idx]
-                            _, prob_mat, _ = model.predict_labels_and_prob(X, mode = 'best match')
+                            decision_mat, prob_mat, _ = model.predict_labels_and_prob(X, mode = 'best match')
                         finally:
                             model.classifier.n_features_in_, model.classifier.features, model.classifier.coef_ = ni, fs, cf
 
-                        full_node_probs[node.original_name] = pd.DataFrame(
-                            prob_mat,
-                            index = self.indata_names,
-                            columns = model.classifier.classes_,
-                        )
+                        full_node_decisions[node.original_name] = pd.DataFrame(decision_mat, index = self.indata_names, columns = model.classifier.classes_)
+                        full_node_probs[node.original_name] = pd.DataFrame(prob_mat, index = self.indata_names, columns = model.classifier.classes_)
                     elif len(children) == 1:
-                        full_node_probs[node.original_name] = pd.DataFrame(
-                            1.0,
-                            index = self.indata_names,
-                            columns = [children[0].original_name],
-                        )
+                        full_node_decisions[node.original_name] = pd.DataFrame(POS_INF, index = self.indata_names, columns = [children[0].original_name])
+                        full_node_probs[node.original_name] = pd.DataFrame(1.0, index = self.indata_names, columns = [children[0].original_name])
                     else:
-                        raise ValueError(
-                            f"🛑 Node '{node.original_name}' has multiple children but no classifier"
-                        )
+                        raise ValueError(f"🛑 Node '{node.original_name}' has multiple children but no classifier")
 
                     for child in children:
                         _predict_full_nodes(child)
 
                 _predict_full_nodes(self.model.tree.root)
-                # 依据所有有效叶节点生成各层标签列表，包括浅层叶节点的重复标签。
+                # Build full matrices by level, including deterministic single-child transitions.
                 tree = self.model.tree
-                leaves = [
-                    node.original_name
-                    for node in tree.iter_nodes(leaf_only = True)
-                    if node.size > 0
-                ]
+                leaves = [node.original_name for node in tree.iter_nodes(leaf_only = True) if node.size > 0]
                 multilevel_labels = tree.get_multilevel_anno(leaves)
-                level_labels = {
-                    depth: pd.unique(multilevel_labels.iloc[:, depth - 1]).tolist()
-                    for depth in range(1, tree.depth + 1)
-                }
-
-                # level1 的根节点概率为 1；后续各列填入父节点分类器输出的原始概率。
-                full_prob_matrix = {
-                    'level1': pd.DataFrame(
-                        1.0,
-                        index = self.indata_names,
-                        columns = [tree.root.original_name],
-                    )
-                }
+                level_labels = {depth: pd.unique(multilevel_labels.iloc[:, depth - 1]).tolist()
+                                for depth in range(1, tree.depth + 1)}
+                full_decision_matrix = {'level1': pd.DataFrame(POS_INF, index = self.indata_names, columns = [tree.root.original_name])}
+                full_probability_matrix = {'level1': pd.DataFrame(1.0, index = self.indata_names, columns = [tree.root.original_name])}
 
                 for depth in range(2, tree.depth + 1):
-                    level_matrix = pd.DataFrame(index = self.indata_names)
+                    level_decision = pd.DataFrame(index = self.indata_names)
+                    level_probability = pd.DataFrame(index = self.indata_names)
                     for label in level_labels[depth]:
                         path = tree.extract_path(label, print_path = False)
-
-                        # 叶节点到最大深度的重复标签代表确定性延伸，局部概率为 1。
                         if depth > len(path):
-                            level_matrix[label] = 1.0
+                            level_decision[label] = POS_INF
+                            level_probability[label] = 1.0
                         else:
                             parent = path[-2].original_name
-                            if label not in full_node_probs[parent].columns:
-                                raise ValueError(
-                                    f"🛑 Label '{label}' is missing from the classifier for '{parent}'"
-                                )
-                            level_matrix[label] = full_node_probs[parent][label]
+                            if label not in full_node_decisions[parent].columns:
+                                raise ValueError(f"🛑 Label '{label}' is missing from the classifier for '{parent}'")
+                            level_decision[label] = full_node_decisions[parent][label]
+                            level_probability[label] = full_node_probs[parent][label]
 
-                    full_prob_matrix[f'level{depth}'] = level_matrix[level_labels[depth]]
+                    full_decision_matrix[f'level{depth}'] = level_decision[level_labels[depth]]
+                    full_probability_matrix[f'level{depth}'] = level_probability[level_labels[depth]]
             for col in labels.columns:
                 labels[col] = labels[col].astype("category")
         logger.info("✅ Prediction done!")
-        result = HierAnnotationResult(
-            labels,
-            decision_mats,
-            prob_mats,
-            self.adata,
-            self.model.tree,
-            reshape_lcpn = reshape_lcpn,
-        )
-        if all_probs and self.model.mode == 'LCPN':
-            result.full_prob_matrix = full_prob_matrix
+        result = HierAnnotationResult(labels, decision_mats, prob_mats, self.adata, self.model.tree, reshape_lcpn = reshape_lcpn)
+        if predict_along_path and self.model.mode == 'LCPN':
+            if reshape_lcpn:
+                result.decision_matrix = full_decision_matrix
+                result.probability_matrix = full_probability_matrix
+            else:
+                result.decision_matrix = full_node_decisions
+                result.probability_matrix = full_node_probs
         return result
