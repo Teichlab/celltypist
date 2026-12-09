@@ -51,6 +51,9 @@ def annotate(filename: Union[AnnData,str] = "",
         (Default: 0.5)
     majority_voting
         Whether to refine the predicted labels by running the majority voting classifier after over-clustering.
+        Individual predictions use the normalized expression matrix. When over-clustering
+        reuses an existing neighbor graph, a graph built from a batch-corrected embedding
+        can change the majority-voting labels even if the expression stays the same.
         (Default: `False`)
     over_clustering
         This argument can be provided in several ways:
